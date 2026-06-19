@@ -1,6 +1,6 @@
 import { defineStore } from 'pinia';
 import { ref, computed } from 'vue';
-import type { CanFrame, DbcMessage, BusStats } from '../types';
+import type { CanFrame, DbcMessage, BusStats, DbcChangeSummary, FrameDecodeDiff, SignalDiff } from '../types';
 import { parseDbc, decodeCanFrame, DEFAULT_DBC_CONTENT } from '../utils/dbc-parser';
 
 let frameIdCounter = 0;
@@ -14,6 +14,8 @@ export const useCanBusStore = defineStore('canbus', () => {
   const filterText = ref('');
   const isCapturing = ref(false);
   const pollInterval = ref<number | null>(null);
+  const lastChangeSummary = ref<DbcChangeSummary | null>(null);
+  const changedFrameIds = ref<Set<string>>(new Set());
 
   const busStats = ref<BusStats>({
     totalFrames: 0,
@@ -99,12 +101,41 @@ export const useCanBusStore = defineStore('canbus', () => {
     frameIdCounter = 0;
   }
 
-  function loadMockDbc() {
-    dbcName.value = '默认定义';
-    parseAndLoadDbc(DEFAULT_DBC_CONTENT);
+  function loadMockDbc(): DbcChangeSummary | null {
+    return parseAndLoadDbc(DEFAULT_DBC_CONTENT, '默认定义');
   }
 
-  function redecodeAllFrames() {
+  function clearChangedHighlight() {
+    changedFrameIds.value = new Set();
+  }
+
+  function computeSignalDiffs(
+    oldDecoded: Record<string, number>,
+    newDecoded: Record<string, number>
+  ): SignalDiff[] {
+    const diffs: SignalDiff[] = [];
+    const allKeys = new Set([...Object.keys(oldDecoded), ...Object.keys(newDecoded)]);
+    for (const key of allKeys) {
+      const oldVal = oldDecoded[key];
+      const newVal = newDecoded[key];
+      if (oldVal !== newVal) {
+        diffs.push({ name: key, oldValue: oldVal, newValue: newVal });
+      }
+    }
+    return diffs;
+  }
+
+  function redecodeAllFrames(
+    oldDbcMessages: Map<number, DbcMessage>,
+    oldDbcName: string
+  ): DbcChangeSummary | null {
+    const snapshot = frames.value.map(f => ({ id: f.id, arbitrationId: f.arbitrationId, decoded: { ...f.decoded } }));
+    const oldSignalNames = new Set<string>();
+    const oldMsgIds = new Set(oldDbcMessages.keys());
+    for (const msg of oldDbcMessages.values()) {
+      for (const sig of msg.signals) oldSignalNames.add(sig.name);
+    }
+
     signals.value = new Map();
     for (const frame of frames.value) {
       const msgDef = dbcMessages.value.get(frame.arbitrationId);
@@ -125,14 +156,108 @@ export const useCanBusStore = defineStore('canbus', () => {
         frame.decoded = {};
       }
     }
+
+    const newSignalNames = new Set<string>();
+    const newMsgIds = new Set(dbcMessages.value.keys());
+    for (const msg of dbcMessages.values()) {
+      for (const sig of msg.signals) newSignalNames.add(sig.name);
+    }
+
+    const frameDiffs: FrameDecodeDiff[] = [];
+    let newlyDecodedCount = 0;
+    let noLongerDecodedCount = 0;
+    let modifiedCount = 0;
+    let unchangedCount = 0;
+    const newChangedIds = new Set<string>();
+
+    for (const snap of snapshot) {
+      const frame = frames.value.find(f => f.id === snap.id);
+      if (!frame) continue;
+      const signalDiffs = computeSignalDiffs(snap.decoded, frame.decoded);
+      const hadDef = oldMsgIds.has(snap.arbitrationId);
+      const hasDef = newMsgIds.has(snap.arbitrationId);
+      let changeType: FrameDecodeDiff['changeType'] = 'unchanged';
+
+      if (!hadDef && hasDef) {
+        changeType = 'added';
+        newlyDecodedCount++;
+      } else if (hadDef && !hasDef) {
+        changeType = 'removed';
+        noLongerDecodedCount++;
+      } else if (signalDiffs.length > 0) {
+        changeType = 'modified';
+        modifiedCount++;
+      } else {
+        unchangedCount++;
+      }
+
+      if (changeType !== 'unchanged') {
+        newChangedIds.add(frame.id);
+        frameDiffs.push({
+          frameId: frame.id,
+          arbitrationId: frame.arbitrationId,
+          oldDecoded: snap.decoded,
+          newDecoded: frame.decoded,
+          signalDiffs,
+          changeType
+        });
+      } else {
+        frameDiffs.push({
+          frameId: frame.id,
+          arbitrationId: frame.arbitrationId,
+          oldDecoded: snap.decoded,
+          newDecoded: frame.decoded,
+          signalDiffs: [],
+          changeType
+        });
+      }
+    }
+
+    changedFrameIds.value = newChangedIds;
+
+    const newMessages: { id: number; name: string; signalCount: number }[] = [];
+    for (const [id, msg] of dbcMessages.value.entries()) {
+      if (!oldMsgIds.has(id)) newMessages.push({ id, name: msg.name, signalCount: msg.signals.length });
+    }
+    const removedMessages: { id: number; name: string; signalCount: number }[] = [];
+    for (const [id, msg] of oldDbcMessages.entries()) {
+      if (!newMsgIds.has(id)) removedMessages.push({ id, name: msg.name, signalCount: msg.signals.length });
+    }
+
+    const summary: DbcChangeSummary = {
+      previousDbcName: oldDbcName,
+      newDbcName: dbcName.value,
+      previousMessageCount: oldDbcMessages.size,
+      newMessageCount: dbcMessages.value.size,
+      previousSignalCount: oldSignalNames.size,
+      newSignalCount: newSignalNames.size,
+      totalFrames: frames.value.length,
+      changedFrameCount: newlyDecodedCount + noLongerDecodedCount + modifiedCount,
+      newlyDecodedCount,
+      noLongerDecodedCount,
+      modifiedCount,
+      unchangedCount,
+      frameDiffs,
+      newMessages,
+      removedMessages,
+      newSignalNames: [...newSignalNames].filter(n => !oldSignalNames.has(n)),
+      removedSignalNames: [...oldSignalNames].filter(n => !newSignalNames.has(n)),
+      timestamp: Date.now()
+    };
+
+    lastChangeSummary.value = summary;
+    return summary;
   }
 
-  function parseAndLoadDbc(text: string, name?: string) {
-    dbcMessages.value = parseDbc(text);
+  function parseAndLoadDbc(text: string, name?: string): DbcChangeSummary | null {
+    const oldDbcMessages = new Map(dbcMessages.value);
+    const oldDbcName = dbcName.value;
+    const parsed = parseDbc(text);
+    dbcMessages.value = parsed;
     if (name) {
       dbcName.value = name;
     }
-    redecodeAllFrames();
+    return redecodeAllFrames(oldDbcMessages, oldDbcName);
   }
 
   function generateMockFrame(): CanFrame {
@@ -234,6 +359,8 @@ export const useCanBusStore = defineStore('canbus', () => {
     filterText,
     busStats,
     isCapturing,
+    lastChangeSummary,
+    changedFrameIds,
     filteredFrames,
     busLoadPercent,
     addFrame,
@@ -243,6 +370,7 @@ export const useCanBusStore = defineStore('canbus', () => {
     startCapture,
     stopCapture,
     decodeFrame,
-    exportFrames
+    exportFrames,
+    clearChangedHighlight
   };
 });
