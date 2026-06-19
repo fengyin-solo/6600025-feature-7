@@ -9,6 +9,7 @@ export const useCanBusStore = defineStore('canbus', () => {
   const frames = ref<CanFrame[]>([]);
   const signals = ref<Map<string, { name: string; data: { time: number; value: number }[] }>>(new Map());
   const dbcMessages = ref<Map<number, DbcMessage>>(new Map());
+  const dbcName = ref<string>('默认定义');
   const filterId = ref('');
   const filterText = ref('');
   const isCapturing = ref(false);
@@ -99,11 +100,39 @@ export const useCanBusStore = defineStore('canbus', () => {
   }
 
   function loadMockDbc() {
+    dbcName.value = '默认定义';
     parseAndLoadDbc(DEFAULT_DBC_CONTENT);
   }
 
-  function parseAndLoadDbc(text: string) {
+  function redecodeAllFrames() {
+    signals.value = new Map();
+    for (const frame of frames.value) {
+      const msgDef = dbcMessages.value.get(frame.arbitrationId);
+      if (msgDef) {
+        const decoded = decodeCanFrame(frame, msgDef);
+        frame.decoded = decoded;
+        for (const [name, value] of Object.entries(decoded)) {
+          if (!signals.value.has(name)) {
+            signals.value.set(name, { name, data: [] });
+          }
+          const sig = signals.value.get(name)!;
+          sig.data.push({ time: frame.timestamp, value });
+          if (sig.data.length > 100) {
+            sig.data = sig.data.slice(-100);
+          }
+        }
+      } else {
+        frame.decoded = {};
+      }
+    }
+  }
+
+  function parseAndLoadDbc(text: string, name?: string) {
     dbcMessages.value = parseDbc(text);
+    if (name) {
+      dbcName.value = name;
+    }
+    redecodeAllFrames();
   }
 
   function generateMockFrame(): CanFrame {
@@ -200,6 +229,7 @@ export const useCanBusStore = defineStore('canbus', () => {
     frames,
     signals,
     dbcMessages,
+    dbcName,
     filterId,
     filterText,
     busStats,

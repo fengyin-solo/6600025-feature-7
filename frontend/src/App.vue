@@ -1,13 +1,44 @@
 <script setup lang="ts">
+import { ref } from 'vue';
 import { useCanBusStore } from './store/canbus';
 import FrameTable from './components/FrameTable.vue';
 import SignalChart from './components/SignalChart.vue';
 
 const store = useCanBusStore();
+const fileInput = ref<HTMLInputElement | null>(null);
 
 function handleLoadDbc() {
   store.loadMockDbc();
-  alert(`已加载 DBC 定义: ${store.dbcMessages.size} 条消息`);
+  alert(`已加载 DBC 定义「${store.dbcName}」: ${store.dbcMessages.size} 条消息`);
+}
+
+function handleImportDbc() {
+  fileInput.value?.click();
+}
+
+function handleFileChange(event: Event) {
+  const input = event.target as HTMLInputElement;
+  const file = input.files?.[0];
+  if (!file) return;
+
+  const reader = new FileReader();
+  reader.onload = (e) => {
+    const content = e.target?.result as string;
+    try {
+      store.parseAndLoadDbc(content, file.name);
+      const msgCount = store.dbcMessages.size;
+      const sigCount = Array.from(store.dbcMessages.values()).reduce((acc, m) => acc + m.signals.length, 0);
+      alert(`已导入 DBC「${file.name}」:\n${msgCount} 条消息, ${sigCount} 个信号\n所有历史帧已重新解码`);
+    } catch (err) {
+      alert(`DBC 文件解析失败: ${(err as Error).message}`);
+    }
+  };
+  reader.onerror = () => {
+    alert('文件读取失败');
+  };
+  reader.readAsText(file);
+
+  input.value = '';
 }
 
 function handleExport() {
@@ -40,8 +71,21 @@ function handleExport() {
           @click="handleLoadDbc"
           class="px-3 py-1.5 bg-gray-700 hover:bg-gray-600 text-gray-200 text-sm rounded transition-colors border border-gray-600"
         >
-          加载DBC
+          加载默认DBC
         </button>
+        <button
+          @click="handleImportDbc"
+          class="px-3 py-1.5 bg-cyan-700 hover:bg-cyan-600 text-white text-sm rounded transition-colors border border-cyan-600"
+        >
+          导入DBC文件
+        </button>
+        <input
+          ref="fileInput"
+          type="file"
+          accept=".dbc,.DBC,.txt"
+          @change="handleFileChange"
+          class="hidden"
+        />
         <button
           @click="store.isCapturing ? store.stopCapture() : store.startCapture()"
           class="px-3 py-1.5 text-sm rounded transition-colors font-medium"
@@ -87,6 +131,7 @@ function handleExport() {
             ● {{ store.isCapturing ? '捕获中' : '已停止' }}
           </span>
         </span>
+        <span>DBC: <span class="text-cyan-400">{{ store.dbcName }}</span></span>
         <span>DBC消息: {{ store.dbcMessages.size }}</span>
       </div>
       <div class="flex items-center gap-4 text-gray-500">
